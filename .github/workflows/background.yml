@@ -1,0 +1,118 @@
+name: background
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/background.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  background:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: tools
+        run: |
+          mkdir -p out
+          cat > sess.swift <<'S'
+          import CoreGraphics
+          let d = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
+          print("on console:", d["kCGSSessionOnConsoleKey"] ?? "-", "| login done:", d["kCGSessionLoginDoneKey"] ?? "-", "| locked:", d["CGSSessionScreenIsLocked"] ?? "-")
+          S
+          cat > sw.swift <<'S'
+          import Darwin
+          guard let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW) else { print("no login framework"); exit(1) }
+          guard let s = dlsym(h, "SACSwitchToLoginWindow") else { print("no switch call"); exit(2) }
+          typealias F = @convention(c) () -> Int32
+          print("switch rc", unsafeBitCast(s, to: F.self)())
+          S
+          swiftc sess.swift -o sess; swiftc sw.swift -o sw; ./sess | tee out/session.txt
+      - name: build
+        run: |
+          git clone -q --depth 1 https://github.com/iced-rs/iced iced
+          cat > iced/examples/screenshot/src/main.rs <<'S'
+          use iced::time::{self, Instant, milliseconds};
+          use iced::widget::{center, text};
+          use iced::window::screenshot::Screenshot;
+          use iced::{Subscription, Task, Widget, window};
+
+          fn main() -> iced::Result {
+              tracing_subscriber::fmt::init();
+              iced::application(App::new, App::update, App::view)
+                  .subscription(App::subscription)
+                  .run()
+          }
+
+          struct App {
+              start: Instant,
+              asked: Option<Instant>,
+              ticks: u32,
+              frames: u32,
+              shots: u32,
+          }
+
+          #[derive(Clone, Debug)]
+          enum Message {
+              Tick,
+              Frame,
+              Shot(Screenshot),
+          }
+
+          impl App {
+              fn new() -> Self {
+                  Self { start: Instant::now(), asked: None, ticks: 0, frames: 0, shots: 0 }
+              }
+
+              fn update(&mut self, message: Message) -> Task<Message> {
+                  match message {
+                      Message::Tick => {
+                          self.ticks += 1;
+                          println!("t={:.1} tick {} frames {}", self.start.elapsed().as_secs_f32(), self.ticks, self.frames);
+                          if self.ticks % 4 == 0 && self.asked.is_none() {
+                              self.asked = Some(Instant::now());
+                              return window::latest().and_then(window::screenshot).map(Message::Shot);
+                          }
+                      }
+                      Message::Frame => self.frames += 1,
+                      Message::Shot(shot) => {
+                          self.shots += 1;
+                          let wait = self.asked.take().map(|at| at.elapsed().as_millis()).unwrap_or(0);
+                          let name = format!("{}-{:02}.png", std::env::var("SHOTS").unwrap_or("shot".into()), self.shots);
+                          let saved = ::image::save_buffer(&name, &shot.rgba, shot.size.width, shot.size.height, ::image::ColorType::Rgba8).is_ok();
+                          println!("t={:.1} SHOT {} at tick {} in {} ms, {}x{}, saved {}", self.start.elapsed().as_secs_f32(), self.shots, self.ticks, wait, shot.size.width, shot.size.height, saved);
+                      }
+                  }
+                  Task::none()
+              }
+
+              fn subscription(&self) -> Subscription<Message> {
+                  Subscription::batch(vec![
+                      time::every(milliseconds(500)).map(|_| Message::Tick),
+                      window::frames().map(|_| Message::Frame),
+                  ])
+              }
+
+              fn view(&self) -> impl Widget<Message> {
+                  center(text!("tick {}", self.ticks).size(80))
+              }
+          }
+          S
+          cd iced && cargo build -q -p screenshot 2>&1 | grep -v '^warning' | tail -40; ls -l target/debug/screenshot
+      - name: foreground, then background
+        run: |
+          P=$PWD/out
+          for b in wgpu vello-cpu; do ICED_BACKEND=$b SHOTS=$P/$b RUST_BACKTRACE=1 ./iced/target/debug/screenshot > $P/$b.log 2>&1 & done
+          sleep 10; screencapture -x $P/screen-foreground.png || true
+          ./sess | tee -a $P/session.txt; echo "--- switch ---" | tee -a $P/wgpu.log $P/vello-cpu.log $P/session.txt
+          ./sw | tee -a $P/session.txt || true
+          sleep 6; ./sess | tee -a $P/session.txt; echo "--- background ---" | tee -a $P/wgpu.log $P/vello-cpu.log
+          sleep 14; ./sess | tee -a $P/session.txt; pgrep -l screenshot | tee -a $P/session.txt
+          screencapture -x $P/screen-background.png 2>&1 | tee -a $P/session.txt || true
+          pkill screenshot || true; tail -5 $P/wgpu.log; tail -5 $P/vello-cpu.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "background-${{ matrix.os }}", path: out, retention-days: 3 }
