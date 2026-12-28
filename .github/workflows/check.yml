@@ -1,0 +1,56 @@
+name: check
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: machine
+        run: |
+          mkdir -p out
+          { sw_vers; uname -m; sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu; df -h /; system_profiler SPDisplaysDataType; spctl --status; } 2>&1 | tee out/machine.txt
+      - name: metal and input rights
+        run: |
+          cat > m.swift <<'S'
+          import Metal
+          import ApplicationServices
+          if let d = MTLCreateSystemDefaultDevice() {
+            print("device:", d.name, "| metal3:", d.supportsFamily(.metal3), "| apple5:", d.supportsFamily(.apple5), "| apple7:", d.supportsFamily(.apple7), "| mac2:", d.supportsFamily(.mac2), "| maxBuffer:", d.maxBufferLength)
+          } else { print("no metal device") }
+          print("input trusted:", AXIsProcessTrusted(), "| screen capture allowed:", CGPreflightScreenCaptureAccess())
+          S
+          swiftc -O m.swift -o m 2>&1 | tail -3; ./m | tee out/metal.txt
+      - name: system pictures
+        run: |
+          screencapture -x out/1-desktop.png; echo "desktop rc $?" | tee out/capture.txt
+          open -a Calculator; sleep 6
+          screencapture -x out/2-calculator.png; echo "calculator rc $?" | tee -a out/capture.txt
+          osascript -e 'quit app "Calculator"' || true
+      - name: build public iced examples
+        run: |
+          git clone -q --depth 1 --branch 0.14.0 https://github.com/iced-rs/iced iced
+          cd iced && time cargo build -q -p system_information -p styling 2>&1 | tail -20
+      - name: iced pictures
+        if: always()
+        run: |
+          cd iced
+          for b in wgpu tiny-skia; do for e in system_information styling; do
+            ICED_BACKEND=$b RUST_BACKTRACE=1 ./target/debug/$e > ../out/$e-$b.log 2>&1 & p=$!
+            sleep 9
+            if kill -0 $p 2>/dev/null; then echo "$e $b running" | tee -a ../out/iced.txt; else echo "$e $b DIED" | tee -a ../out/iced.txt; fi
+            screencapture -x ../out/3-$e-$b.png
+            kill $p 2>/dev/null || true; sleep 1
+          done; done
+          ls -l ../out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "pictures-${{ matrix.os }}", path: out, retention-days: 3 }
