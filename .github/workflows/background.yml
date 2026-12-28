@@ -73,7 +73,7 @@ jobs:
                       Message::Tick => {
                           self.ticks += 1;
                           println!("t={:.1} tick {} frames {}", self.start.elapsed().as_secs_f32(), self.ticks, self.frames);
-                          if self.ticks % 4 == 0 && self.asked.is_none() {
+                          if self.ticks % 4 == 2 && self.asked.is_none() {
                               self.asked = Some(Instant::now());
                               return window::latest().and_then(window::screenshot).map(Message::Shot);
                           }
@@ -91,29 +91,33 @@ jobs:
               }
 
               fn subscription(&self) -> Subscription<Message> {
-                  Subscription::batch(vec![
-                      time::every(milliseconds(500)).map(|_| Message::Tick),
-                      window::frames().map(|_| Message::Frame),
-                  ])
+                  let tick = time::every(milliseconds(500)).map(|_| Message::Tick);
+                  if std::env::var_os("FRAMES").is_some() {
+                      Subscription::batch(vec![tick, window::frames().map(|_| Message::Frame)])
+                  } else {
+                      tick
+                  }
               }
 
               fn view(&self) -> impl Widget<Message> {
-                  center(text!("tick {}", self.ticks).size(80))
+                  center(text!("change {}", self.ticks / 4).size(80))
               }
           }
           S
           cd iced && cargo build -q -p screenshot 2>&1 | grep -v '^warning' | tail -40; ls -l target/debug/screenshot
       - name: foreground, then background
         run: |
-          P=$PWD/out
-          for b in wgpu vello-cpu; do ICED_BACKEND=$b SHOTS=$P/$b RUST_BACKTRACE=1 ./iced/target/debug/screenshot > $P/$b.log 2>&1 & done
-          sleep 10; screencapture -x $P/screen-foreground.png || true
-          ./sess | tee -a $P/session.txt; echo "--- switch ---" | tee -a $P/wgpu.log $P/vello-cpu.log $P/session.txt
+          P=$PWD/out; S=./iced/target/debug/screenshot
+          ICED_BACKEND=wgpu SHOTS=$P/wgpu $S >> $P/wgpu.log 2>&1 & A=$!
+          ICED_BACKEND=vello-cpu SHOTS=$P/vello-cpu $S >> $P/vello-cpu.log 2>&1 & B=$!
+          ICED_BACKEND=wgpu FRAMES=1 SHOTS=$P/frames $S >> $P/frames.log 2>&1 & C=$!
+          mark() { echo "--- $1 ---" | tee -a $P/wgpu.log $P/vello-cpu.log $P/frames.log $P/session.txt; }
+          use() { for i in "wgpu $A" "vello-cpu $B" "frames $C"; do set -- $i; echo "$1 cpu time $(ps -o time= -p $2)"; done | tee -a $P/session.txt; }
+          sleep 10; use; sleep 10; use; ./sess | tee -a $P/session.txt; mark switch
           ./sw | tee -a $P/session.txt || true
-          sleep 6; ./sess | tee -a $P/session.txt; echo "--- background ---" | tee -a $P/wgpu.log $P/vello-cpu.log
-          sleep 14; ./sess | tee -a $P/session.txt; pgrep -l screenshot | tee -a $P/session.txt
-          screencapture -x $P/screen-background.png 2>&1 | tee -a $P/session.txt || true
-          pkill screenshot || true; tail -5 $P/wgpu.log; tail -5 $P/vello-cpu.log
+          sleep 5; ./sess | tee -a $P/session.txt; mark background; use; sleep 10; use; sleep 5
+          ./sess | tee -a $P/session.txt; screencapture -x $P/screen-background.png 2>&1 | tee -a $P/session.txt || true
+          mark end; kill $A $B $C || true
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "background-${{ matrix.os }}", path: out, retention-days: 3 }
