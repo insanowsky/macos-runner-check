@@ -35,6 +35,7 @@ jobs:
         run: |
           git clone -q --depth 1 https://github.com/iced-rs/iced iced
           cat > iced/examples/screenshot/src/main.rs <<'S'
+          //! Counts ticks and frames and saves pictures of its own window.
           use iced::time::{self, Instant, milliseconds};
           use iced::widget::{center, text};
           use iced::window::screenshot::Screenshot;
